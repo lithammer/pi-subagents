@@ -92,9 +92,9 @@ type Child = {
   waits: Set<Promise<void>>;
   submissions: number;
   replies: Map<number, Completion>;
-  accountedUsage: UsageState["models"];
-  usageRead?: Promise<ChildUsageTotals | undefined>;
-  lastUsage?: { ledger: UsageState; totals: ChildUsageTotals };
+  recordedUsage: UsageState["models"];
+  usageQueue?: Promise<ChildUsageTotals | undefined>;
+  lastRead?: { ledger: UsageState; totals: ChildUsageTotals };
   answer?: number;
 };
 
@@ -207,11 +207,11 @@ export class Subagents {
       waits: new Set(),
       submissions: 0,
       replies: new Map(),
-      accountedUsage: {},
+      recordedUsage: {},
     };
     this.children.set(id, child);
 
-    let seenUsage: UsageState | undefined;
+    let seenLedger: UsageState | undefined;
     watch.start(async (call) => {
       if (call.kind !== "value" || this.closed) return;
 
@@ -229,8 +229,8 @@ export class Subagents {
 
       const ledger = call.value.docs[UsageDoc.definition.kind] as
         UsageState | undefined;
-      if (ledger && ledger !== seenUsage) {
-        seenUsage = ledger;
+      if (ledger && ledger !== seenLedger) {
+        seenLedger = ledger;
         // Background compaction can add usage after the last submission settles.
         if (!child.state.pending) await this.recordUsage(child);
       }
@@ -327,13 +327,16 @@ export class Subagents {
     return snapshot(child);
   }
 
-  private async abortAndWaitForSettlement(child: Child, background = false) {
-    await child.conversation.abort(context, { background });
-    await Promise.all([...child.waits]);
-  }
-
   close() {
     return (this.closing ??= this.closeAll());
+  }
+
+  private async abortAndWaitForSettlement(
+    child: Child,
+    options = { background: false },
+  ) {
+    await child.conversation.abort(context, options);
+    await Promise.all([...child.waits]);
   }
 
   private async closeAll() {
@@ -342,10 +345,10 @@ export class Subagents {
     await Promise.all(children.map((child) => child.watch.stop()));
     const providerSessions: string[] = [];
     try {
-      // Settlement needs the harness ledger and the outgoing Pi session.
+      // Settle while the harness and the outgoing Pi session are still open.
       const shutdown = await Promise.allSettled([
         ...children.map(async (child) => {
-          await this.abortAndWaitForSettlement(child, true);
+          await this.abortAndWaitForSettlement(child, { background: true });
           // Stopping the watch can drop a pending background usage update.
           await this.recordUsage(child);
         }),
@@ -538,11 +541,11 @@ export class Subagents {
   }
 
   private recordUsage(child: Child) {
-    // Take fresh snapshots in order even if the watch and settlement overlap.
+    // Queue reads so the watch and settlement can't record snapshots out of order.
     const read = () => this.readAndRecordUsage(child);
-    return (child.usageRead = child.usageRead
-      ? child.usageRead.then(read)
-      : read());
+    const next = child.usageQueue ? child.usageQueue.then(read) : read();
+    child.usageQueue = next;
+    return next;
   }
 
   private async readAndRecordUsage(
@@ -555,9 +558,9 @@ export class Subagents {
         context,
       );
       if (!ledger) return;
-      if (child.lastUsage?.ledger === ledger) return child.lastUsage.totals;
+      if (child.lastRead?.ledger === ledger) return child.lastRead.totals;
       const totals = this.accountForUsage(child, ledger.models);
-      child.lastUsage = { ledger, totals };
+      child.lastRead = { ledger, totals };
       return totals;
     } catch (error) {
       // The harness reports storage failure through onReport.
@@ -572,7 +575,7 @@ export class Subagents {
     child: Child,
     usageByModel: UsageState["models"],
   ): ChildUsageTotals {
-    const summary: ChildUsageTotals = {
+    const totals: ChildUsageTotals = {
       input: 0,
       output: 0,
       cacheRead: 0,
@@ -580,16 +583,16 @@ export class Subagents {
       cost: 0,
     };
     for (const [modelKey, usage] of Object.entries(usageByModel)) {
-      summary.input += usage.input;
-      summary.output += usage.output;
-      summary.cacheRead += usage.cacheRead;
-      summary.cacheWrite += usage.cacheWrite;
-      summary.cost += usage.cost.total;
-      const previous = child.accountedUsage[modelKey];
+      totals.input += usage.input;
+      totals.output += usage.output;
+      totals.cacheRead += usage.cacheRead;
+      totals.cacheWrite += usage.cacheWrite;
+      totals.cost += usage.cost.total;
+      const previous = child.recordedUsage[modelKey];
       const delta = previous ? subtractUsage(usage, previous) : usage;
       if (!hasUsage(delta)) continue;
 
-      // Use the known pair when it matches Durable's flattened key.
+      // Durable joins provider and model with a slash, which either ID can contain.
       const firstSlash = modelKey.indexOf("/");
       const selected =
         modelKey === child.state.model ? child.selectedModel : undefined;
@@ -601,14 +604,14 @@ export class Subagents {
           usage: delta,
           note: child.state.id,
         });
-        child.accountedUsage[modelKey] = usage;
+        child.recordedUsage[modelKey] = usage;
       } catch {
         this.reportFailure(
           `Could not record usage for subagent ${child.state.id}.`,
         );
       }
     }
-    return summary;
+    return totals;
   }
 
   private child(id: string) {
