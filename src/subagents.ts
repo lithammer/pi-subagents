@@ -15,7 +15,10 @@ import {
   createModels,
   getSupportedThinkingLevels,
 } from "@earendil-works/pi-ai/models";
-import type { ModelRegistry } from "@earendil-works/pi-coding-agent";
+import type {
+  ExtensionAPI,
+  ModelRegistry,
+} from "@earendil-works/pi-coding-agent";
 import { truncateHead } from "@earendil-works/pi-coding-agent";
 import {
   AssistantEntry,
@@ -62,10 +65,10 @@ export type Completion = {
   status: "completed" | "stopped" | "failed";
   output: string;
   durationMs: number;
-  usage?: UsageSummary;
+  usage?: ChildUsageTotals;
 };
 
-type UsageSummary = Pick<
+type ChildUsageTotals = Pick<
   Usage,
   "input" | "output" | "cacheRead" | "cacheWrite"
 > & {
@@ -82,6 +85,7 @@ type SpawnConfig = {
 
 type Child = {
   state: Omit<AgentSnapshot, "activity">;
+  selectedModel: Pick<Model<Api>, "provider" | "id">;
   liveActivity?: string;
   conversation: Conversation;
   watch: ConversationWatch;
@@ -89,6 +93,8 @@ type Child = {
   submissions: number;
   replies: Map<number, Completion>;
   accountedUsage: UsageState["models"];
+  usageRead?: Promise<ChildUsageTotals | undefined>;
+  lastUsage?: { ledger: UsageState; totals: ChildUsageTotals };
   answer?: number;
 };
 
@@ -99,7 +105,6 @@ export class Subagents {
   private readonly providers = new Set<string>();
   private closed = false;
   private closing?: Promise<void>;
-  private pendingUsage?: Usage;
   private harness!: Harness;
 
   private constructor(
@@ -107,6 +112,7 @@ export class Subagents {
     private readonly onChange: (agents: AgentSnapshot[]) => void,
     private readonly onComplete: (completion: Completion) => void,
     private readonly onFailure: (message: string) => void,
+    private readonly appendUsage: ExtensionAPI["appendUsage"],
   ) {}
 
   static async create(
@@ -114,8 +120,15 @@ export class Subagents {
     onChange: (agents: AgentSnapshot[]) => void,
     onComplete: (completion: Completion) => void,
     onFailure: (message: string) => void,
+    appendUsage: ExtensionAPI["appendUsage"],
   ) {
-    const agents = new Subagents(parent, onChange, onComplete, onFailure);
+    const agents = new Subagents(
+      parent,
+      onChange,
+      onComplete,
+      onFailure,
+      appendUsage,
+    );
     const registry = createRegistry();
     registry.install(CodingTools);
 
@@ -188,6 +201,7 @@ export class Subagents {
         status: "idle",
         pending: 0,
       },
+      selectedModel: config.model,
       conversation,
       watch,
       waits: new Set(),
@@ -197,6 +211,7 @@ export class Subagents {
     };
     this.children.set(id, child);
 
+    let seenUsage: UsageState | undefined;
     watch.start(async (call) => {
       if (call.kind !== "value" || this.closed) return;
 
@@ -211,6 +226,14 @@ export class Subagents {
             ? "thinking"
             : undefined;
       this.changed();
+
+      const ledger = call.value.docs[UsageDoc.definition.kind] as
+        UsageState | undefined;
+      if (ledger && ledger !== seenUsage) {
+        seenUsage = ledger;
+        // Background compaction can add usage after the last submission settles.
+        if (!child.state.pending) await this.recordUsage(child);
+      }
     });
 
     const submission = await this.submit(child, task, "followUp");
@@ -262,13 +285,6 @@ export class Subagents {
     return failures;
   }
 
-  takePendingUsage() {
-    if (this.closed) return undefined;
-    const usage = this.pendingUsage;
-    this.pendingUsage = undefined;
-    return usage;
-  }
-
   async result(id: string, submission?: number) {
     const child = this.child(id);
     const reply =
@@ -305,11 +321,15 @@ export class Subagents {
 
   async stop(id: string) {
     const child = this.child(id);
-    await child.conversation.abort(context);
-    await Promise.all([...child.waits]);
+    await this.abortAndWaitForSettlement(child);
     child.state.status = "stopped";
     this.changed();
     return snapshot(child);
+  }
+
+  private async abortAndWaitForSettlement(child: Child, background = false) {
+    await child.conversation.abort(context, { background });
+    await Promise.all([...child.waits]);
   }
 
   close() {
@@ -318,25 +338,33 @@ export class Subagents {
 
   private async closeAll() {
     this.closed = true;
-    await Promise.all(
-      [...this.children.values()].map((child) => child.watch.stop()),
-    );
+    const children = [...this.children.values()];
+    await Promise.all(children.map((child) => child.watch.stop()));
     const providerSessions: string[] = [];
     try {
-      for (const child of this.children.values()) {
-        const provider = await this.harness.snapshot(
-          ProviderDoc,
-          child.conversation.id,
-          context,
-        );
-        if (provider) providerSessions.push(provider.sessionId);
+      // Settlement needs the harness ledger and the outgoing Pi session.
+      const shutdown = await Promise.allSettled([
+        ...children.map(async (child) => {
+          await this.abortAndWaitForSettlement(child, true);
+          // Stopping the watch can drop a pending background usage update.
+          await this.recordUsage(child);
+        }),
+        ...children.map(async (child) => {
+          const provider = await this.harness.snapshot(
+            ProviderDoc,
+            child.conversation.id,
+            context,
+          );
+          if (provider) providerSessions.push(provider.sessionId);
+        }),
+      ]);
+      for (const result of shutdown) {
+        if (result.status === "rejected") throw result.reason;
       }
     } finally {
       try {
         await this.harness.close(context);
-        await Promise.all(
-          [...this.children.values()].flatMap((child) => [...child.waits]),
-        );
+        await Promise.all(children.flatMap((child) => [...child.waits]));
       } finally {
         // Providers such as openai-codex hold a socket per session, which
         // keeps Pi from exiting. pi-durable cleans up through its own copy
@@ -474,23 +502,7 @@ export class Subagents {
         ? "idle"
         : completion.status;
     if (!child.state.pending) delete child.state.runningSince;
-    if (!this.closed) {
-      try {
-        const ledger = await this.harness.snapshot(
-          UsageDoc,
-          child.conversation.id,
-          context,
-        );
-        if (ledger)
-          completion.usage = this.accountForUsage(child, ledger.models);
-      } catch (error) {
-        // The harness reports storage failure through onReport.
-        if (!(error instanceof SessionFailed))
-          this.reportFailure(
-            `Could not read usage for subagent ${completion.id}.`,
-          );
-      }
-    }
+    completion.usage = await this.recordUsage(child);
     child.replies.set(number, completion);
     this.changed();
     // The caller of stop() already has the stopped state; a notice would
@@ -525,31 +537,76 @@ export class Subagents {
     }
   }
 
+  private recordUsage(child: Child) {
+    // Take fresh snapshots in order even if the watch and settlement overlap.
+    const read = () => this.readAndRecordUsage(child);
+    return (child.usageRead = child.usageRead
+      ? child.usageRead.then(read)
+      : read());
+  }
+
+  private async readAndRecordUsage(
+    child: Child,
+  ): Promise<ChildUsageTotals | undefined> {
+    try {
+      const ledger = await this.harness.snapshot(
+        UsageDoc,
+        child.conversation.id,
+        context,
+      );
+      if (!ledger) return;
+      if (child.lastUsage?.ledger === ledger) return child.lastUsage.totals;
+      const totals = this.accountForUsage(child, ledger.models);
+      child.lastUsage = { ledger, totals };
+      return totals;
+    } catch (error) {
+      // The harness reports storage failure through onReport.
+      if (!(error instanceof SessionFailed))
+        this.reportFailure(
+          `Could not read usage for subagent ${child.state.id}.`,
+        );
+    }
+  }
+
   private accountForUsage(
     child: Child,
-    models: UsageState["models"],
-  ): UsageSummary {
-    const summary: UsageSummary = {
+    usageByModel: UsageState["models"],
+  ): ChildUsageTotals {
+    const summary: ChildUsageTotals = {
       input: 0,
       output: 0,
       cacheRead: 0,
       cacheWrite: 0,
       cost: 0,
     };
-    for (const [key, usage] of Object.entries(models)) {
+    for (const [modelKey, usage] of Object.entries(usageByModel)) {
       summary.input += usage.input;
       summary.output += usage.output;
       summary.cacheRead += usage.cacheRead;
       summary.cacheWrite += usage.cacheWrite;
       summary.cost += usage.cost.total;
-      const previous = child.accountedUsage[key];
-      const delta = previous ? combineUsage(usage, previous, -1) : usage;
-      if (delta.totalTokens === 0 && delta.cost.total === 0) continue;
+      const previous = child.accountedUsage[modelKey];
+      const delta = previous ? subtractUsage(usage, previous) : usage;
+      if (!hasUsage(delta)) continue;
 
-      this.pendingUsage = this.pendingUsage
-        ? combineUsage(this.pendingUsage, delta, 1)
-        : delta;
-      child.accountedUsage[key] = usage;
+      // Use the known pair when it matches Durable's flattened key.
+      const firstSlash = modelKey.indexOf("/");
+      const selected =
+        modelKey === child.state.model ? child.selectedModel : undefined;
+      try {
+        this.appendUsage({
+          kind: "subagent",
+          provider: selected?.provider ?? modelKey.slice(0, firstSlash),
+          model: selected?.id ?? modelKey.slice(firstSlash + 1),
+          usage: delta,
+          note: child.state.id,
+        });
+        child.accountedUsage[modelKey] = usage;
+      } catch {
+        this.reportFailure(
+          `Could not record usage for subagent ${child.state.id}.`,
+        );
+      }
     }
     return summary;
   }
@@ -640,28 +697,34 @@ function modelErrorKind(message: AssistantMessage) {
     : "provider error";
 }
 
-function combineUsage(first: Usage, second: Usage, sign: 1 | -1): Usage {
+function hasUsage(usage: Usage): boolean {
+  return [...Object.values(usage), ...Object.values(usage.cost)].some(
+    (value) => typeof value === "number" && value !== 0,
+  );
+}
+
+function subtractUsage(total: Usage, previous: Usage): Usage {
   return {
-    input: first.input + sign * second.input,
-    output: first.output + sign * second.output,
-    cacheRead: first.cacheRead + sign * second.cacheRead,
-    cacheWrite: first.cacheWrite + sign * second.cacheWrite,
-    ...(first.cacheWrite1h !== undefined || second.cacheWrite1h !== undefined
-      ? {
-          cacheWrite1h:
-            (first.cacheWrite1h ?? 0) + sign * (second.cacheWrite1h ?? 0),
-        }
-      : {}),
-    ...(first.reasoning !== undefined || second.reasoning !== undefined
-      ? { reasoning: (first.reasoning ?? 0) + sign * (second.reasoning ?? 0) }
-      : {}),
-    totalTokens: first.totalTokens + sign * second.totalTokens,
+    input: total.input - previous.input,
+    output: total.output - previous.output,
+    cacheRead: total.cacheRead - previous.cacheRead,
+    cacheWrite: total.cacheWrite - previous.cacheWrite,
+    ...(total.cacheWrite1h !== undefined && {
+      cacheWrite1h: total.cacheWrite1h - (previous.cacheWrite1h ?? 0),
+    }),
+    ...(total.reasoning !== undefined && {
+      reasoning: total.reasoning - (previous.reasoning ?? 0),
+    }),
+    ...(total.imageOutput !== undefined && {
+      imageOutput: total.imageOutput - (previous.imageOutput ?? 0),
+    }),
+    totalTokens: total.totalTokens - previous.totalTokens,
     cost: {
-      input: first.cost.input + sign * second.cost.input,
-      output: first.cost.output + sign * second.cost.output,
-      cacheRead: first.cost.cacheRead + sign * second.cost.cacheRead,
-      cacheWrite: first.cost.cacheWrite + sign * second.cost.cacheWrite,
-      total: first.cost.total + sign * second.cost.total,
+      input: total.cost.input - previous.cost.input,
+      output: total.cost.output - previous.cost.output,
+      cacheRead: total.cost.cacheRead - previous.cost.cacheRead,
+      cacheWrite: total.cost.cacheWrite - previous.cost.cacheWrite,
+      total: total.cost.total - previous.cost.total,
     },
   };
 }

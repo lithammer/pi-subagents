@@ -341,7 +341,7 @@ test(
         typeof submission === "number" && Number.isSafeInteger(submission),
       );
       submissions.push(submission);
-      checkUsage(index);
+      checkUsage(index + 1);
     }
 
     const submission = submissions.at(-2);

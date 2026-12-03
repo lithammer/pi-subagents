@@ -79,7 +79,6 @@ function formatCost(cost: number) {
   return `$${cost.toFixed(cost > 0 && cost < 0.01 ? 4 : 2)}`;
 }
 
-// Usage is the agent's running total, not the spend of one submission.
 function formatUsage(usage: Completion["usage"]) {
   if (!usage) return "";
   const tokens =
@@ -415,6 +414,7 @@ export default function (pi: ExtensionAPI) {
       refresh,
       complete,
       showFailure,
+      (record) => pi.appendUsage(record),
     );
     const agents = await runtime;
     if (!session) throw new Error("The parent session has closed.");
@@ -431,7 +431,6 @@ export default function (pi: ExtensionAPI) {
       "description" | "promptSnippet" | "promptGuidelines"
     > & { properties: Properties },
     run: (
-      open: () => Promise<Subagents>,
       args: Parameters<ToolDefinition<TObject<Properties>>["execute"]>[1],
       ctx: ExtensionContext,
     ) => Promise<Result>,
@@ -443,25 +442,14 @@ export default function (pi: ExtensionAPI) {
       executionMode: "sequential",
       ...tool,
       parameters: Type.Object(properties, { additionalProperties: false }),
-      async execute(toolCallId, args, signal, _onUpdate, ctx) {
+      async execute(_toolCallId, args, signal, _onUpdate, ctx) {
         signal?.throwIfAborted();
         if (!session) throw new Error("The parent session has closed.");
 
-        let agents: Subagents | undefined;
-        const result = await run(
-          async () => (agents ??= await openAgents(ctx)),
-          args,
-          ctx,
-        );
-
-        const usage =
-          agents && toolCallId && !signal?.aborted
-            ? agents.takePendingUsage()
-            : undefined;
+        const result = await run(args, ctx);
         return {
           content: [{ type: "text", text: text(result) }],
           details: result,
-          ...(usage && { usage }),
         };
       },
       renderCall(args, theme) {
@@ -598,8 +586,8 @@ export default function (pi: ExtensionAPI) {
         ),
       },
     },
-    async (open, args, ctx) =>
-      (await open()).spawn(
+    async (args, ctx) =>
+      (await openAgents(ctx)).spawn(
         args.task,
         oneLine(args.label ?? "", 80) || oneLine(args.task),
         {
@@ -639,8 +627,8 @@ export default function (pi: ExtensionAPI) {
         ),
       },
     },
-    async (open, args) =>
-      (await open()).send(
+    async (args, ctx) =>
+      (await openAgents(ctx)).send(
         args.id,
         args.task,
         args.delivery === "steer" ? "steer" : "followUp",
@@ -664,7 +652,8 @@ export default function (pi: ExtensionAPI) {
         ),
       },
     },
-    async (open, args) => (await open()).result(args.id, args.submission),
+    async (args, ctx) =>
+      (await openAgents(ctx)).result(args.id, args.submission),
     replyText,
   );
 
@@ -676,7 +665,7 @@ export default function (pi: ExtensionAPI) {
       promptSnippet: "Diagnose a stuck or failed background agent",
       properties: { id },
     },
-    async (open, args) => (await open()).diagnose(args.id),
+    async (args, ctx) => (await openAgents(ctx)).diagnose(args.id),
     (diagnosis) => diagnosis.output,
   );
 
@@ -688,7 +677,7 @@ export default function (pi: ExtensionAPI) {
       promptSnippet: "List background agents",
       properties: {},
     },
-    async (open) => (runtime ? (await open()).list() : []),
+    async (_args, ctx) => (runtime ? (await openAgents(ctx)).list() : []),
     (agents) => agents.map(agentLine).join("\n") || "No subagents.",
   );
 
@@ -700,7 +689,7 @@ export default function (pi: ExtensionAPI) {
       promptSnippet: "Cancel a background agent's work",
       properties: { id },
     },
-    async (open, args) => (await open()).stop(args.id),
+    async (args, ctx) => (await openAgents(ctx)).stop(args.id),
     agentLine,
   );
 
