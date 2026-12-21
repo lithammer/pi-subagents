@@ -1,2 +1,5 @@
 #!/bin/sh
-exec bun fmt --check
+status=0
+bun fmt --check || status=1
+bun lint || status=1
+exit "$status"
