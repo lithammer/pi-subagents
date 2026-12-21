@@ -220,6 +220,7 @@ for (const [action, name] of [
               throw new AggregateError(
                 [failure, error],
                 `Test failed and could not stop child shell ${pid}`,
+                { cause: error },
               );
           }
         }
