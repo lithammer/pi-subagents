@@ -8,6 +8,7 @@ import type {
 } from "@earendil-works/pi-ai";
 import {
   cleanupSessionResources,
+  contentText,
   isContextOverflow,
   isRetryableAssistantError,
 } from "@earendil-works/pi-ai";
@@ -463,16 +464,9 @@ export class Subagents {
           (tx) => tx.entry(AssistantEntry, settled.answer),
           context,
         );
+        const message = entry?.model?.[0];
         const output =
-          entry?.model
-            ?.flatMap((message) =>
-              message.role === "assistant"
-                ? message.content.flatMap((part) =>
-                    part.type === "text" ? [part.text] : [],
-                  )
-                : [],
-            )
-            .join("\n") ?? "";
+          message?.role === "assistant" ? contentText(message.content) : "";
         outcome = { status: "completed", output };
         newReply = child.answer !== settled.answer;
         child.answer = settled.answer;
