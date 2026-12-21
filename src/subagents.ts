@@ -90,7 +90,7 @@ type Child = {
   liveActivity?: string;
   conversation: Conversation;
   watch: ConversationWatch;
-  operations: Promise<void>;
+  commandQueue: Promise<void>;
   waits: Set<Promise<void>>;
   submissions: number;
   replies: Map<number, Completion>;
@@ -208,7 +208,7 @@ export class Subagents {
       selectedModel: config.model,
       conversation,
       watch,
-      operations: Promise.resolve(),
+      commandQueue: Promise.resolve(),
       waits: new Set(),
       submissions: 0,
       replies: new Map(),
@@ -274,6 +274,53 @@ export class Subagents {
     };
   }
 
+  async result(id: string, submission?: number) {
+    const child = this.child(id);
+    const reply =
+      submission === undefined
+        ? [...child.replies.values()].at(-1)
+        : child.replies.get(submission);
+    if (!reply && submission !== undefined)
+      throw new Error(
+        `No saved reply for submission ${submission} of ${id}. ` +
+          `Saved submission numbers: ${[...child.replies.keys()].join(", ") || "none"}. ` +
+          "Use one of those numbers with subagent_result, or use the submission number from subagent_spawn or subagent_send once its completion notification arrives.",
+      );
+    if (!reply)
+      return {
+        ...snapshot(child),
+        output:
+          "No completed reply yet. A notification arrives when the task settles.",
+      };
+
+    const truncated = truncateHead(reply.output);
+    if (!truncated.truncated) return { ...reply };
+    return {
+      ...reply,
+      output: truncated.content,
+      truncated: true,
+      fullOutputPath: await this.replyPath(reply),
+    };
+  }
+
+  async stop(id: string) {
+    const child = this.child(id);
+    return this.enqueue(child, async () => {
+      await this.abortAndWaitForSettlement(child);
+      child.state.status = "stopped";
+      this.changed();
+      return snapshot(child);
+    });
+  }
+
+  close() {
+    return (this.closing ??= this.closeAll().finally(async () => {
+      await Promise.allSettled(this.replyFiles.values());
+      if (this.replyDirectory)
+        await rm(await this.replyDirectory, { recursive: true, force: true });
+    }));
+  }
+
   private async recentFailures(child: Child) {
     const failures: string[] = [];
     let cursor: Cursor | undefined;
@@ -296,92 +343,45 @@ export class Subagents {
     return failures;
   }
 
-  async result(id: string, submission?: number) {
-    const child = this.child(id);
-    const reply =
-      submission === undefined
-        ? [...child.replies.values()].at(-1)
-        : child.replies.get(submission);
-    if (!reply && submission !== undefined)
-      throw new Error(
-        `No saved reply for submission ${submission} of ${id}. ` +
-          `Saved submission numbers: ${[...child.replies.keys()].join(", ") || "none"}. ` +
-          "Use one of those numbers with subagent_result, or use the submission number from subagent_spawn or subagent_send once its completion notification arrives.",
-      );
-    if (!reply)
-      return {
-        ...snapshot(child),
-        output:
-          "No completed reply yet. A notification arrives when the task settles.",
-      };
+  private replyPath(reply: Completion) {
+    const existing = this.replyFiles.get(reply);
+    if (existing) return existing;
 
-    const result = { ...reply };
-    const truncated = truncateHead(result.output);
-    if (!truncated.truncated) return result;
-
-    let file = this.replyFiles.get(reply);
-    if (!file) {
-      file = this.writeReply(reply);
-      this.replyFiles.set(reply, file);
-    }
-    return {
-      ...result,
-      output: truncated.content,
-      truncated: true,
-      fullOutputPath: await file,
-    };
+    const file = this.writeReply(reply).catch((error) => {
+      this.replyFiles.delete(reply);
+      throw error;
+    });
+    this.replyFiles.set(reply, file);
+    return file;
   }
 
   private async writeReply(reply: Completion) {
-    try {
-      this.replyDirectory ??= mkdtemp(join(tmpdir(), "pi-subagents-")).catch(
-        (error) => {
-          this.replyDirectory = undefined;
-          throw error;
-        },
-      );
-      const path = join(
-        await this.replyDirectory,
-        `${reply.id}-${reply.submission}.txt`,
-      );
-      await writeFile(path, reply.output, { mode: 0o600 });
-      return path;
-    } catch (error) {
-      this.replyFiles.delete(reply);
-      throw error;
-    }
+    this.replyDirectory ??= mkdtemp(join(tmpdir(), "pi-subagents-")).catch(
+      (error) => {
+        this.replyDirectory = undefined;
+        throw error;
+      },
+    );
+    const path = join(
+      await this.replyDirectory,
+      `${reply.id}-${reply.submission}.txt`,
+    );
+    await writeFile(path, reply.output, { mode: 0o600 });
+    return path;
   }
 
-  async stop(id: string) {
-    const child = this.child(id);
-    return this.enqueue(child, async () => {
-      await this.abortAndWaitForSettlement(child);
-      child.state.status = "stopped";
-      this.changed();
-      return snapshot(child);
-    });
-  }
-
-  // Durable withdraws queued inputs only once per abort. Admit no new input
-  // until the abort settles, but let sends through while the model runs.
-  private enqueue<T>(child: Child, operation: () => Promise<T>) {
-    const result = child.operations.then(() => {
+  // Durable withdraws queued inputs only once per abort. Wait for the stop
+  // to finish before sending again, but never wait for a model reply here.
+  private enqueue<T>(child: Child, command: () => Promise<T>) {
+    const result = child.commandQueue.then(() => {
       this.assertOpen();
-      return operation();
+      return command();
     });
-    child.operations = result.then(
+    child.commandQueue = result.then(
       () => {},
       () => {},
     );
     return result;
-  }
-
-  close() {
-    return (this.closing ??= this.closeAll().finally(async () => {
-      await Promise.allSettled(this.replyFiles.values());
-      if (this.replyDirectory)
-        await rm(await this.replyDirectory, { recursive: true, force: true });
-    }));
   }
 
   private async abortAndWaitForSettlement(
@@ -401,7 +401,7 @@ export class Subagents {
       // Settle while the harness and the outgoing Pi session are still open.
       const shutdown = await Promise.allSettled([
         ...children.map(async (child) => {
-          await child.operations;
+          await child.commandQueue;
           await this.abortAndWaitForSettlement(child, { background: true });
           // Stopping the watch can drop a pending background usage update.
           await this.recordUsage(child);

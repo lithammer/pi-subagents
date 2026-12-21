@@ -614,7 +614,7 @@ export default function (pi: ExtensionAPI) {
     {
       description:
         "Send a follow-up task to an existing background agent. It keeps its model, thinking level, and conversation. " +
-        "If a stop is in progress, waits for it to finish before sending. Returns a submission number; completion arrives as a notification.",
+        "The tool waits for any stop in progress, then returns a submission number. Completion arrives as a notification.",
       promptSnippet: "Message an existing background agent to keep its context",
       properties: {
         id,
@@ -640,7 +640,8 @@ export default function (pi: ExtensionAPI) {
     "result",
     {
       description:
-        "Return a background agent's reply by submission number, or its latest if omitted (up to 50 KB/2,000 lines). Larger replies share one file per submission until session end or tree navigation.",
+        "Return a background agent's reply by submission number, or its latest reply if omitted (up to 50 KB/2,000 lines). " +
+        "For longer replies, repeated reads return the same file path until the session ends or you navigate the session tree.",
       promptSnippet: "Read a background agent's reply",
       properties: {
         id,
