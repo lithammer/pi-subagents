@@ -459,7 +459,9 @@ export class Subagents {
     let newReply = true;
     try {
       const settled = await submission.wait(context);
-      if (settled.status === "done" && settled.type === "input") {
+      if (settled.type !== "input")
+        throw new Error("Expected a subagent input submission.");
+      if (settled.status === "done") {
         const entry = await child.conversation.commit(
           (tx) => tx.entry(AssistantEntry, settled.answer),
           context,
@@ -473,15 +475,15 @@ export class Subagents {
       } else {
         const stopped = settled.reason === "aborted";
         // Pi saves notices in the parent session. Never copy raw provider errors.
-        const status =
+        const httpLabel =
           settled.reason === "model_error" && typeof settled.detail === "string"
-            ? httpStatus(settled.detail)
+            ? httpStatusLabel(settled.detail)
             : undefined;
         outcome = {
           status: stopped ? "stopped" : "failed",
-          output: status
-            ? `model_error: model request failed (${status})`
-            : (settled.reason ?? settled.status),
+          output: httpLabel
+            ? `${settled.reason}: ${modelFailure(httpLabel)}`
+            : settled.reason,
         };
       }
     } catch {
@@ -649,7 +651,7 @@ function snapshot({ state, liveActivity }: Child): AgentSnapshot {
 function describeFailure(entry: EntryRecord) {
   const message = entry.model?.[0];
   if (message?.role === "assistant" && message.stopReason === "error")
-    return `model request failed (${modelErrorKind(message)})`;
+    return modelFailure(modelErrorKind(message));
 
   if (
     !ToolResultEntry.is(entry) ||
@@ -688,19 +690,23 @@ function toolName(name: string) {
   );
 }
 
+function modelFailure(kind: string) {
+  return `model request failed (${kind})`;
+}
+
 function modelErrorKind(message: AssistantMessage) {
   if (isContextOverflow(message)) return "context overflow";
   return (
-    httpStatus(message.errorMessage ?? "") ??
+    httpStatusLabel(message.errorMessage ?? "") ??
     (isRetryableAssistantError(message) ? "retryable error" : "provider error")
   );
 }
 
-function httpStatus(error: string) {
-  const status =
-    /^(?:HTTP )?([45]\d\d)\b/.exec(error) ??
-    /^.* error \(([45]\d\d)\):/.exec(error);
-  return status ? `HTTP ${status[1]}` : undefined;
+function httpStatusLabel(error: string) {
+  const match =
+    /^HTTP ([45]\d\d)\b/.exec(error) ??
+    /^Mistral API error \(([45]\d\d)\):/.exec(error);
+  return match ? `HTTP ${match[1]}` : undefined;
 }
 
 function hasUsage(usage: Usage): boolean {
