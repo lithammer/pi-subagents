@@ -178,7 +178,6 @@ for (const [action, name] of [
                 );
               }, wait);
               await initial.waitForIdle();
-              pid = undefined;
               return;
             }
             break;
@@ -212,14 +211,19 @@ for (const [action, name] of [
         }
         assertNoChildNotice(initial);
         if (current !== initial) assertNoChildNotice(current);
-      } finally {
+      } catch (failure) {
         if (pid !== undefined) {
           try {
             process.kill(pid, "SIGKILL");
           } catch (error) {
-            if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error;
+            if ((error as NodeJS.ErrnoException).code !== "ESRCH")
+              throw new AggregateError(
+                [failure, error],
+                `Test failed and could not stop child shell ${pid}`,
+              );
           }
         }
+        throw failure;
       }
     },
   );
