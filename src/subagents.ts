@@ -43,7 +43,7 @@ import {
 import { NodeExecutionEnv } from "@earendil-works/pi-durable/env/node";
 import { CodingTools } from "@earendil-works/pi-durable/tools";
 import { randomUUID } from "node:crypto";
-import { mkdtemp, writeFile } from "node:fs/promises";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -102,6 +102,8 @@ type Child = {
 
 export class Subagents {
   private readonly children = new Map<string, Child>();
+  private readonly replyFiles = new Map<Completion, Promise<string>>();
+  private replyDirectory?: Promise<string>;
   private readonly models = createModels();
   private readonly environments = new Map<string, NodeExecutionEnv>();
   private readonly providers = new Set<string>();
@@ -317,15 +319,37 @@ export class Subagents {
     const truncated = truncateHead(result.output);
     if (!truncated.truncated) return result;
 
-    const directory = await mkdtemp(join(tmpdir(), "pi-subagents-"));
-    const path = join(directory, `${id}.txt`);
-    await writeFile(path, result.output, { mode: 0o600 });
+    let file = this.replyFiles.get(reply);
+    if (!file) {
+      file = this.writeReply(reply);
+      this.replyFiles.set(reply, file);
+    }
     return {
       ...result,
       output: truncated.content,
       truncated: true,
-      fullOutputPath: path,
+      fullOutputPath: await file,
     };
+  }
+
+  private async writeReply(reply: Completion) {
+    try {
+      this.replyDirectory ??= mkdtemp(join(tmpdir(), "pi-subagents-")).catch(
+        (error) => {
+          this.replyDirectory = undefined;
+          throw error;
+        },
+      );
+      const path = join(
+        await this.replyDirectory,
+        `${reply.id}-${reply.submission}.txt`,
+      );
+      await writeFile(path, reply.output, { mode: 0o600 });
+      return path;
+    } catch (error) {
+      this.replyFiles.delete(reply);
+      throw error;
+    }
   }
 
   async stop(id: string) {
@@ -353,7 +377,11 @@ export class Subagents {
   }
 
   close() {
-    return (this.closing ??= this.closeAll());
+    return (this.closing ??= this.closeAll().finally(async () => {
+      await Promise.allSettled(this.replyFiles.values());
+      if (this.replyDirectory)
+        await rm(await this.replyDirectory, { recursive: true, force: true });
+    }));
   }
 
   private async abortAndWaitForSettlement(

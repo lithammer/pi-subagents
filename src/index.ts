@@ -115,7 +115,7 @@ function replyText(reply: Reply) {
   return (
     `${completionHead(reply)}\n${reply.output}` +
     ("fullOutputPath" in reply
-      ? `\n[Truncated. Full reply: ${reply.fullOutputPath}]`
+      ? `\n[Truncated. Full reply until session end or tree navigation: ${reply.fullOutputPath}]`
       : "")
   );
 }
@@ -640,7 +640,7 @@ export default function (pi: ExtensionAPI) {
     "result",
     {
       description:
-        "Return a background agent's reply by submission number, or its latest if omitted (up to 50 KB/2,000 lines, with a path for overflow).",
+        "Return a background agent's reply by submission number, or its latest if omitted (up to 50 KB/2,000 lines). Larger replies share one file per submission until session end or tree navigation.",
       promptSnippet: "Read a background agent's reply",
       properties: {
         id,
