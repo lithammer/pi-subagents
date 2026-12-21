@@ -253,9 +253,7 @@ export class Subagents {
   async diagnose(id: string) {
     const child = this.child(id);
 
-    const failures = (await this.failures(child))
-      .slice(-20)
-      .map(({ entry, failure }) => `#${entry} · ${failure}`);
+    const failures = await this.recentFailures(child);
     const { model, status, pending, activity } = snapshot(child);
     return {
       id,
@@ -270,15 +268,22 @@ export class Subagents {
     };
   }
 
-  private async failures(child: Child) {
-    const failures: { entry: number; failure: string }[] = [];
+  private async recentFailures(child: Child) {
+    const failures: string[] = [];
     let cursor: Cursor | undefined;
     do {
-      const page = await child.conversation.entries({}, 100, cursor, context);
+      const page = await child.conversation.entries(
+        { order: "descending" },
+        100,
+        cursor,
+        context,
+      );
       this.assertOpen();
       for (const entry of page.items) {
         const failure = describeFailure(entry);
-        if (failure) failures.push({ entry: entry.id, failure });
+        if (!failure) continue;
+        failures.push(`#${entry.id} · ${failure}`);
+        if (failures.length === 20) return failures;
       }
       cursor = page.next;
     } while (cursor);
@@ -473,15 +478,16 @@ export class Subagents {
         child.answer = settled.answer;
       } else {
         const stopped = settled.reason === "aborted";
-        const cause = stopped
-          ? undefined
-          : (await this.failures(child)).at(-1)?.failure;
+        // Pi saves notices in the parent session. Never copy raw provider errors.
+        const status =
+          settled.reason === "model_error" && typeof settled.detail === "string"
+            ? httpStatus(settled.detail)
+            : undefined;
         outcome = {
           status: stopped ? "stopped" : "failed",
-          // Pi saves completion notices and tool results in the parent
-          // session, so name the cause only in describeFailure's known words.
-          output:
-            (settled.reason ?? settled.status) + (cause ? `: ${cause}` : ""),
+          output: status
+            ? `model_error: model request failed (${status})`
+            : (settled.reason ?? settled.status),
         };
       }
     } catch {
@@ -690,14 +696,17 @@ function toolName(name: string) {
 
 function modelErrorKind(message: AssistantMessage) {
   if (isContextOverflow(message)) return "context overflow";
-  const error = message.errorMessage ?? "";
+  return (
+    httpStatus(message.errorMessage ?? "") ??
+    (isRetryableAssistantError(message) ? "retryable error" : "provider error")
+  );
+}
+
+function httpStatus(error: string) {
   const status =
     /^(?:HTTP )?([45]\d\d)\b/.exec(error) ??
     /^.* error \(([45]\d\d)\):/.exec(error);
-  if (status) return `HTTP ${status[1]}`;
-  return isRetryableAssistantError(message)
-    ? "retryable error"
-    : "provider error";
+  return status ? `HTTP ${status[1]}` : undefined;
 }
 
 function hasUsage(usage: Usage): boolean {
