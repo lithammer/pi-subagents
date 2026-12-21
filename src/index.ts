@@ -614,7 +614,7 @@ export default function (pi: ExtensionAPI) {
     {
       description:
         "Send a follow-up task to an existing background agent. It keeps its model, thinking level, and conversation. " +
-        "Returns a submission number; completion arrives as a notification.",
+        "If a stop is in progress, waits for it to finish before sending. Returns a submission number; completion arrives as a notification.",
       promptSnippet: "Message an existing background agent to keep its context",
       properties: {
         id,

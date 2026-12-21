@@ -90,6 +90,7 @@ type Child = {
   liveActivity?: string;
   conversation: Conversation;
   watch: ConversationWatch;
+  operations: Promise<void>;
   waits: Set<Promise<void>>;
   submissions: number;
   replies: Map<number, Completion>;
@@ -205,6 +206,7 @@ export class Subagents {
       selectedModel: config.model,
       conversation,
       watch,
+      operations: Promise.resolve(),
       waits: new Set(),
       submissions: 0,
       replies: new Map(),
@@ -237,14 +239,15 @@ export class Subagents {
       }
     });
 
-    const submission = await this.submit(child, task, "followUp");
-    return { ...snapshot(child), submission };
+    return this.send(id, task, "followUp");
   }
 
   async send(id: string, task: string, delivery: "followUp" | "steer") {
     const child = this.child(id);
-    const submission = await this.submit(child, task, delivery);
-    return { ...snapshot(child), submission };
+    return this.enqueue(child, async () => {
+      const submission = await this.submit(child, task, delivery);
+      return { ...snapshot(child), submission };
+    });
   }
 
   list() {
@@ -327,10 +330,26 @@ export class Subagents {
 
   async stop(id: string) {
     const child = this.child(id);
-    await this.abortAndWaitForSettlement(child);
-    child.state.status = "stopped";
-    this.changed();
-    return snapshot(child);
+    return this.enqueue(child, async () => {
+      await this.abortAndWaitForSettlement(child);
+      child.state.status = "stopped";
+      this.changed();
+      return snapshot(child);
+    });
+  }
+
+  // Durable withdraws queued inputs only once per abort. Admit no new input
+  // until the abort settles, but let sends through while the model runs.
+  private enqueue<T>(child: Child, operation: () => Promise<T>) {
+    const result = child.operations.then(() => {
+      this.assertOpen();
+      return operation();
+    });
+    child.operations = result.then(
+      () => {},
+      () => {},
+    );
+    return result;
   }
 
   close() {
@@ -354,6 +373,7 @@ export class Subagents {
       // Settle while the harness and the outgoing Pi session are still open.
       const shutdown = await Promise.allSettled([
         ...children.map(async (child) => {
+          await child.operations;
           await this.abortAndWaitForSettlement(child, { background: true });
           // Stopping the watch can drop a pending background usage update.
           await this.recordUsage(child);
@@ -415,7 +435,6 @@ export class Subagents {
     task: string,
     delivery: "followUp" | "steer",
   ) {
-    this.assertOpen();
     child.state.pending++;
     child.state.runningSince ??= Date.now();
     child.state.status = "running";
@@ -640,9 +659,8 @@ const settledActivity = {
 
 function snapshot({ state, liveActivity }: Child): AgentSnapshot {
   // The watch can clear live activity before settle() drops the pending count.
-  // A send can start after stop() copies the waits.
   const activity =
-    state.pending > 0 || state.status === "running"
+    state.status === "running"
       ? (liveActivity ?? "queued")
       : settledActivity[state.status];
   return { ...state, activity };
